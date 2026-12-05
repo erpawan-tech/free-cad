@@ -1,0 +1,80 @@
+# GUI macro: renders review images from output/Waterproof_Enclosure.FCStd into output/views.
+# Run waterproof_enclosure.FCMacro first.  Does not modify the saved document.
+import os
+import FreeCAD as App
+import FreeCADGui as Gui
+import Part
+from pivy import coin
+
+V = App.Vector
+here = os.path.dirname(os.path.abspath(__file__))
+out = os.path.join(here, "output", "views")
+os.makedirs(out, exist_ok=True)
+src = App.openDocument(os.path.join(here, "output", "Waterproof_Enclosure.FCStd"))
+S = {n: src.getObject(n).Shape.copy() for n in
+     ("Bottom_Base_Solid", "Top_Lid_Solid", "PCB_89x74x50",
+      "Gasket_Installed_Reference", "Gasket_Free_Reference")}
+base, lid, pcb, gk, free = S.values()
+H = gk.BoundBox.ZMax
+GREY, LIGHT, GREEN, ORANGE = (0.45, 0.50, 0.56), (0.78, 0.80, 0.84), (0.12, 0.55, 0.22), (0.92, 0.35, 0.08)
+
+
+def render(name, items, direction, size=(1600, 1200)):
+    doc = App.newDocument("view_" + name)
+    for i, (shape, color, alpha) in enumerate(items):
+        o = doc.addObject("Part::Feature", "p%d" % i)
+        o.Shape = shape
+        o.ViewObject.ShapeColor = color
+        o.ViewObject.Transparency = alpha
+        o.ViewObject.DisplayMode = "Flat Lines"
+        o.ViewObject.Selectable = False    # no hover highlight in the images
+    doc.recompute()
+    view = Gui.getDocument(doc.Name).activeView()
+    view.setAnimationEnabled(False)
+    view.setCameraType("Orthographic")
+    d = V(*direction)
+    d.normalize()                       # viewing direction
+    up = V(0, 0, 1) if abs(d.z) < 0.99 else V(0, 1, 0)
+    z = -d
+    x = up.cross(z)
+    x.normalize()
+    y = z.cross(x)
+    view.setCameraOrientation(App.Rotation(x, y, z, "ZXY"))
+    view.fitAll()
+    Gui.updateGui()
+    view.saveImage(os.path.join(out, name + ".png"), size[0], size[1], "White")
+    App.closeDocument(doc.Name)
+
+
+def moved(shape, v):
+    s = shape.copy()
+    s.translate(V(*v))
+    return s
+
+
+render("01_closed", [(base, GREY, 0), (lid, LIGHT, 0)], (-1, 1, -0.8))
+render("02_open_with_pcb", [(base, GREY, 0), (pcb, GREEN, 0), (gk, ORANGE, 0),
+                            (moved(lid, (0, 0, 75)), LIGHT, 0)], (-1, 1, -0.8))
+render("03_base_top_gasket", [(base, GREY, 0), (gk, ORANGE, 0)], (0, 0, -1))
+render("04_lid_top_screws", [(lid, LIGHT, 0)], (0, 0, -1))
+render("05_lid_underside", [(lid, LIGHT, 0)], (-0.6, 0.6, 1))
+render("06_gland_left", [(base, GREY, 0), (lid, LIGHT, 0)], (1, 0, 0))
+render("07_gland_right", [(base, GREY, 0), (lid, LIGHT, 0)], (-1, 0, 0))
+
+# Cross sections through the rim at X=0 (looking along -X)
+clip = Part.makeBox(0.4, 14, 22, V(-0.2, 37, H - 10))
+sec = lambda s: s.common(clip)
+render("08_section_compressed", [(sec(base), GREY, 0), (sec(lid), LIGHT, 0),
+                                 (sec(gk), ORANGE, 0)], (-1, 0, 0))
+# Before compression: lid lifted so it just touches the free cord
+lift = free.BoundBox.ZMax - H
+render("09_section_before_compression", [(sec(base), GREY, 0), (sec(moved(lid, (0, 0, lift))), LIGHT, 0),
+                                         (sec(free), ORANGE, 0)], (-1, 0, 0))
+half = Part.makeBox(200, 100, 150, V(-100, 0, -5))
+render("10_half_section", [(base.common(half), GREY, 0), (lid.common(half), LIGHT, 0),
+                           (pcb.common(half), GREEN, 0), (gk.common(half), ORANGE, 0)], (0.0, 1, 0))
+
+App.closeDocument(src.Name)
+App.Console.PrintMessage("views written to %s\n" % out)
+if os.environ.get("ENCLOSURE_AUTOCLOSE"):
+    os._exit(0)

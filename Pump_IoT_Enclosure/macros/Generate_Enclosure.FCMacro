@@ -1,0 +1,778 @@
+# -*- coding: utf-8 -*-
+"""
+Pump IoT waterproof PCB enclosure (ABS): build, validate, export, screenshot.
+
+GUI:       Macro > Macros... > select this file > Execute  (does everything)
+Headless:  freecadcmd.exe Generate_Enclosure.FCMacro       (no screenshots)
+
+Dimensions live in ../scripts/enclosure_parameters.py.
+Outputs go to ../output and ../screenshots and are overwritten on each run.
+"""
+import math
+import os
+import runpy
+import sys
+
+import FreeCAD as App
+import Mesh
+import MeshPart
+import Part
+import Import
+
+V = App.Vector
+
+PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(PROJECT, "scripts")
+# run_path re-reads the files every time, so GUI re-runs never use stale values
+P = runpy.run_path(os.path.join(SCRIPTS, "enclosure_parameters.py"))["P"]
+
+# =============================================================================
+# DERIVED DIMENSIONS
+# =============================================================================
+def derive(p):
+    d = {}
+    d["hole_x"] = p["hole_spacing_x"] / 2.0
+    d["hole_y"] = p["hole_spacing_y"] / 2.0
+    # Standoff must contain the whole screw tail without entering the floor.
+    tail = p["pcb_screw_length"] - p["pcb_thickness"] - p["pcb_washer_thickness"]
+    d["screw_tail"] = tail
+    d["standoff"] = float(math.ceil(max(p["pcb_min_underside_clearance"],
+                                        tail + p["pcb_screw_tip_clearance"])))
+    d["pcb_z"] = p["floor"] + d["standoff"]
+    d["comp_top"] = d["pcb_z"] + p["pcb_assembly_height"]
+    d["H"] = d["comp_top"] + p["headroom"]          # mating plane
+    d["overall_h"] = d["H"] + p["lid_rim_height"]
+
+    d["cx"] = p["pcb_length"] / 2.0 + p["clearance_x"]   # cavity half sizes
+    d["cy"] = p["pcb_width"] / 2.0 + p["clearance_y"]
+    d["cr"] = p["cavity_corner_r"]
+
+    # Offsets measured outward from the cavity wall
+    d["off_gc"] = p["inner_land"] + p["groove_width"] / 2.0
+    d["off_gi"] = p["inner_land"]
+    d["off_go"] = p["inner_land"] + p["groove_width"]
+    d["off_flange"] = d["off_go"] + p["outer_land"]
+    d["flange_chamfer"] = max(d["off_flange"] - p["wall"], 0.0)
+
+    # Lid screws sit on the corner diagonal, fully outside the gasket path
+    radial = (d["cr"] + d["off_go"] + p["groove_to_insert_web"]
+              + p["lid_insert_hole_dia"] / 2.0)
+    d["screw_radial"] = radial
+    k = radial / math.sqrt(2.0)
+    d["sx"] = d["cx"] - d["cr"] + k
+    d["sy"] = d["cy"] - d["cr"] + k
+
+    d["overall_x"] = 2 * max(d["sx"] + p["boss_dia"] / 2.0, d["cx"] + d["off_flange"])
+    d["overall_y"] = 2 * max(d["sy"] + p["boss_dia"] / 2.0, d["cy"] + d["off_flange"])
+    d["gland_z"] = d["pcb_z"] + p["gland_height_above_pcb"]
+    d["pocket_off"] = -(p["spigot_gap"] + p["spigot_width"])
+    d["pocket_depth"] = p["lid_rim_height"] - p["lid_panel"]
+
+    gx, gy, gr = d["cx"] + d["off_gc"], d["cy"] + d["off_gc"], d["cr"] + d["off_gc"]
+    d["gasket_length"] = 4 * (gx - gr) + 4 * (gy - gr) + 2 * math.pi * gr
+    d["compressed_h"] = p["cord_dia"] * (1.0 - p["target_compression"])
+    d["actual_compression"] = 1.0 - p["groove_depth"] / p["cord_dia"]
+    d["groove_fill"] = (math.pi * p["cord_dia"] ** 2 / 4.0
+                        / (p["groove_width"] * p["groove_depth"]))
+    return d
+
+
+def check_parameters(p, d):
+    """Fail early on parameter combinations that cannot work."""
+    rules = [
+        (min(p["clearance_x"], p["clearance_y"]) >= p["min_side_clearance"],
+         "PCB side clearance below minimum"),
+        (p["headroom"] >= 5.0, "headroom below 5 mm"),
+        (abs(d["compressed_h"] - p["groove_depth"]) < 0.05,
+         "lid hard stop does not match target compression: "
+         "set groove_depth = cord_dia*(1-target_compression)"),
+        (p["groove_width"] > p["cord_dia"], "groove narrower than cord"),
+        (d["groove_fill"] < 0.95, "groove over-filled"),
+        (min(p["inner_land"], p["outer_land"]) >= 1.2, "gasket land too thin"),
+        (p["boss_dia"] / 2.0 - p["lid_top_edge_r"] >= p["cbore_dia"] / 2.0,
+         "lid edge radius cuts into the screw recess"),
+        (p["lid_rim_height"] - p["cbore_depth"] >= 2.5, "too little material under screw head"),
+        (p["lid_screw_length"] - (p["lid_rim_height"] - p["cbore_depth"])
+         < p["lid_relief_depth"], "M3 screw bottoms out in base"),
+        (d["gland_z"] + p["gland_nut_across_corners"] / 2.0
+         < d["H"] - p["flange_height"] - d["flange_chamfer"], "gland fouls the flange"),
+        (d["gland_z"] - p["gland_nut_across_corners"] / 2.0
+         > p["floor"] + p["floor_inner_r"], "gland fouls the floor"),
+        (p["clearance_x"] > p["gland_thread_length"] - p["wall"],
+         "gland thread reaches the PCB"),
+    ]
+    failed = [msg for ok, msg in rules if not ok]
+    if failed:
+        raise ValueError("Parameter errors: " + "; ".join(failed))
+
+
+# =============================================================================
+# GEOMETRY HELPERS
+# =============================================================================
+def rounded_rect_wire(hx, hy, r, z):
+    """Closed rounded rectangle, half sizes hx/hy, corner radius r, at height z."""
+    c = math.cos(math.pi / 4.0)
+    pts = lambda x, y: V(x, y, z)
+    ix, iy = hx - r, hy - r
+    edges = [
+        Part.makeLine(pts(-ix, -hy), pts(ix, -hy)),
+        Part.Arc(pts(ix, -hy), pts(ix + r * c, -iy - r * c), pts(hx, -iy)).toShape(),
+        Part.makeLine(pts(hx, -iy), pts(hx, iy)),
+        Part.Arc(pts(hx, iy), pts(ix + r * c, iy + r * c), pts(ix, hy)).toShape(),
+        Part.makeLine(pts(ix, hy), pts(-ix, hy)),
+        Part.Arc(pts(-ix, hy), pts(-ix - r * c, iy + r * c), pts(-hx, iy)).toShape(),
+        Part.makeLine(pts(-hx, iy), pts(-hx, -iy)),
+        Part.Arc(pts(-hx, -iy), pts(-ix - r * c, -iy - r * c), pts(-ix, -hy)).toShape(),
+    ]
+    return Part.Wire(edges)
+
+
+def offset_wire(d, off, z):
+    """Rounded rectangle concentric with the cavity, offset outward by 'off'."""
+    return rounded_rect_wire(d["cx"] + off, d["cy"] + off, d["cr"] + off, z)
+
+
+def offset_prism(d, off, z0, z1):
+    return Part.Face(offset_wire(d, off, z0)).extrude(V(0, 0, z1 - z0))
+
+
+def ring(d, off_in, off_out, z0, z1):
+    return offset_prism(d, off_out, z0, z1).cut(offset_prism(d, off_in, z0, z1))
+
+
+def cylinder(dia, z0, z1, x, y):
+    return Part.makeCylinder(dia / 2.0, z1 - z0, V(x, y, z0))
+
+
+def screw_positions(d):
+    return [(sx * d["sx"], sy * d["sy"]) for sx in (-1, 1) for sy in (-1, 1)]
+
+
+def pcb_hole_positions(d):
+    return [(sx * d["hole_x"], sy * d["hole_y"]) for sx in (-1, 1) for sy in (-1, 1)]
+
+
+def corner_boss(p, d, sx, sy, z0, z1):
+    """Round boss on the corner diagonal plus a solid web tying it to the wall."""
+    ax = math.copysign(d["cx"] - d["cr"], sx)
+    ay = math.copysign(d["cy"] - d["cr"], sy)
+    start = d["cr"] + 0.5
+    web = Part.makeBox(d["screw_radial"] - start, p["boss_dia"], z1 - z0,
+                       V(start, -p["boss_dia"] / 2.0, z0))
+    angle = math.atan2(math.copysign(1, sy), math.copysign(1, sx))
+    web.rotate(V(0, 0, 0), V(0, 0, 1), math.degrees(angle))
+    web.translate(V(ax, ay, 0))
+    return web.fuse(cylinder(p["boss_dia"], z0, z1, sx, sy))
+
+
+def horizontal_edges_at(shape, z, tol=1e-4):
+    return [e for e in shape.Edges
+            if abs(e.BoundBox.ZMin - z) < tol and abs(e.BoundBox.ZMax - z) < tol]
+
+
+def safe_fillet(shape, radius, edges, label, warnings):
+    """Fillet; on kernel failure keep the sharp shape and record a warning."""
+    if radius <= 0 or not edges:
+        return shape
+    try:
+        out = shape.makeFillet(radius, edges)
+        if out.isValid() and len(out.Solids) == len(shape.Solids):
+            return out
+    except Exception as exc:  # OpenCascade raises generic errors
+        warnings.append("Fillet '%s' failed: %s" % (label, exc))
+        return shape
+    warnings.append("Fillet '%s' produced invalid geometry; skipped" % label)
+    return shape
+
+
+def require_solid(shape, name):
+    if shape.isNull() or not shape.isValid() or len(shape.Solids) != 1:
+        raise RuntimeError("%s: null/invalid or not a single solid (solids=%d)"
+                           % (name, 0 if shape.isNull() else len(shape.Solids)))
+    return shape
+
+
+# =============================================================================
+# BOTTOM BASE
+# =============================================================================
+def make_outer_housing(p, d, warnings):
+    """Walls, floor and sealing flange, with the cavity removed."""
+    H, off_w = d["H"], p["wall"]
+    body = offset_prism(d, off_w, 0, H)
+    body = safe_fillet(body, p["bottom_edge_r"], horizontal_edges_at(body, 0),
+                       "base bottom edge", warnings)
+    # Flange: 45 degree underside (printable without support) then vertical band
+    z_band = H - p["flange_height"]
+    if d["flange_chamfer"] > 0:
+        under = Part.makeLoft([offset_wire(d, off_w, z_band - d["flange_chamfer"]),
+                               offset_wire(d, d["off_flange"], z_band)], True, True)
+        body = body.fuse(under)
+    body = body.fuse(offset_prism(d, d["off_flange"], z_band, H))
+
+    cavity = offset_prism(d, 0, p["floor"], H + 1)
+    cavity = safe_fillet(cavity, p["floor_inner_r"],
+                         horizontal_edges_at(cavity, p["floor"]),
+                         "cavity floor radius", warnings)
+    return body.cut(cavity).removeSplitter()
+
+
+def make_lid_screw_bosses(p, d, warnings):
+    bosses = []
+    cavity = offset_prism(d, 0, -1, d["H"] + 1)
+    for x, y in screw_positions(d):
+        b = corner_boss(p, d, x, y, 0, d["H"]).removeSplitter()
+        # round the exposed bottom rim of the boss to match the housing
+        circles = [e for e in horizontal_edges_at(b, 0)
+                   if e.Curve.__class__.__name__ == "Circle"]
+        b = safe_fillet(b, p["bottom_edge_r"], circles, "boss bottom edge", warnings)
+        bosses.append(b.cut(cavity))
+    return Part.makeCompound(bosses)
+
+
+def make_pcb_pillars(p, d):
+    pillars = []
+    z0, z1 = p["floor"], d["pcb_z"]
+    for x, y in pcb_hole_positions(d):
+        col = cylinder(p["pillar_dia"], z0, z1, x, y)
+        foot = Part.makeCone(p["pillar_foot_dia"] / 2.0, p["pillar_dia"] / 2.0,
+                             p["pillar_foot_height"], V(x, y, z0))
+        pillars.append(col.fuse(foot).removeSplitter())
+    return Part.makeCompound(pillars)
+
+
+def make_pcb_insert_holes(p, d):
+    """Insert bore at the top, screw-tail relief below; floor stays full thickness."""
+    holes = []
+    top = d["pcb_z"]
+    for x, y in pcb_hole_positions(d):
+        bore = cylinder(p["pcb_insert_hole_dia"], top - p["pcb_insert_length"] - 0.5,
+                        top + 0.1, x, y)
+        relief = cylinder(p["pcb_relief_dia"], p["floor"], top + 0.1, x, y)
+        holes.append(bore.fuse(relief).removeSplitter())
+    return Part.makeCompound(holes)
+
+
+def make_lid_insert_holes(p, d):
+    holes = []
+    H = d["H"]
+    for x, y in screw_positions(d):
+        bore = cylinder(p["lid_insert_hole_dia"],
+                        H - p["lid_insert_length"] - p["lid_insert_bore_extra"],
+                        H + 0.1, x, y)
+        relief = cylinder(p["lid_clear_dia"], H - p["lid_relief_depth"], H + 0.1, x, y)
+        holes.append(bore.fuse(relief).removeSplitter())
+    return Part.makeCompound(holes)
+
+
+def make_gasket_groove(p, d, warnings):
+    """Continuous closed-loop groove cutter with small bottom radii."""
+    z0 = d["H"] - p["groove_depth"]
+    g = ring(d, d["off_gi"], d["off_go"], z0, d["H"])
+    g = safe_fillet(g, p["groove_bottom_r"], horizontal_edges_at(g, z0),
+                    "groove bottom", warnings)
+    return g
+
+
+def make_gland_cutter_args(p, d, side):
+    """Position/direction of a PG9 cutter; side = -1 (left) or +1 (right)."""
+    inner = d["cx"] - 2.0
+    length = p["wall"] + 4.0
+    base = V(side * inner, p["gland_y"], d["gland_z"])
+    rotation = App.Rotation(V(0, 0, 1), V(side, 0, 0))
+    return p["gland_hole_dia"] / 2.0, length, App.Placement(base, rotation)
+
+
+# =============================================================================
+# TOP LID
+# =============================================================================
+def make_lid_body(p, d, warnings):
+    H, top = d["H"], d["overall_h"]
+    body = offset_prism(d, d["off_flange"], H, top)
+    for x, y in screw_positions(d):
+        body = body.fuse(corner_boss(p, d, x, y, H, top))
+    body = body.removeSplitter()
+    body = safe_fillet(body, p["lid_top_edge_r"], horizontal_edges_at(body, top),
+                       "lid top edge", warnings)
+    # Underside pocket leaves a thin centre panel and a deep, stiff perimeter
+    ceiling = H + d["pocket_depth"]
+    pocket = offset_prism(d, d["pocket_off"], H - 1, ceiling)
+    pocket = safe_fillet(pocket, p["lid_ceiling_r"], horizontal_edges_at(pocket, ceiling),
+                         "lid ceiling radius", warnings)
+    body = body.cut(pocket)
+    # Alignment spigot: enters the base cavity, inboard of the gasket
+    spigot = ring(d, d["pocket_off"], -p["spigot_gap"], H - p["spigot_depth"], H)
+    z = H - p["spigot_depth"]
+    outer_len = offset_wire(d, -p["spigot_gap"], z)
+    lead_edges = [e for e in horizontal_edges_at(spigot, z)
+                  if outer_len.distToShape(Part.Vertex(e.valueAt(
+                      (e.FirstParameter + e.LastParameter) / 2.0)))[0] < 0.01]
+    try:
+        chamfered = spigot.makeChamfer(p["spigot_chamfer"], lead_edges)
+        if not chamfered.isValid():
+            raise RuntimeError("invalid result")
+        spigot = chamfered
+    except Exception as exc:
+        warnings.append("Spigot lead-in chamfer failed: %s" % exc)
+    return body.fuse(spigot).removeSplitter()
+
+
+def make_lid_screw_holes(p, d):
+    holes = []
+    H, top = d["H"], d["overall_h"]
+    for x, y in screw_positions(d):
+        through = cylinder(p["lid_clear_dia"], H - 1, top + 1, x, y)
+        recess = cylinder(p["cbore_dia"], top - p["cbore_depth"], top + 1, x, y)
+        holes.append(through.fuse(recess).removeSplitter())
+    return Part.makeCompound(holes)
+
+
+# =============================================================================
+# REFERENCE PARTS (never exported with the enclosure)
+# =============================================================================
+def make_pcb_reference(p, d):
+    """Board plus full-height component envelope, with screw head keep-outs."""
+    env = Part.makeBox(p["pcb_length"], p["pcb_width"], p["pcb_assembly_height"],
+                       V(-p["pcb_length"] / 2.0, -p["pcb_width"] / 2.0, d["pcb_z"]))
+    z_top_board = d["pcb_z"] + p["pcb_thickness"]
+    for x, y in pcb_hole_positions(d):
+        env = env.cut(cylinder(p["pcb_hole_dia"], d["pcb_z"] - 1, z_top_board + 0.1, x, y))
+        env = env.cut(cylinder(p["pcb_screw_head_keepout_dia"], z_top_board,
+                               z_top_board + p["pcb_screw_head_keepout_h"], x, y))
+    return env
+
+
+def make_gasket_reference(p, d, warnings):
+    """Installed (compressed) cord: same cross-section area, height = groove depth."""
+    h = p["groove_depth"]
+    w = math.pi * p["cord_dia"] ** 2 / 4.0 / h
+    off = d["off_gc"]
+    z0 = d["H"] - h
+    g = ring(d, off - w / 2.0, off + w / 2.0, z0, d["H"])
+    # rounded bottom corners, as the cord seats into the groove radius
+    return safe_fillet(g, p["groove_bottom_r"], horizontal_edges_at(g, z0),
+                       "gasket reference", warnings)
+
+
+def make_gasket_free(p, d):
+    """Uncompressed round cord resting on the groove floor (for illustration)."""
+    z = d["H"] - p["groove_depth"] + p["cord_dia"] / 2.0
+    path = offset_wire(d, d["off_gc"], z)
+    start = V(0, -(d["cy"] + d["off_gc"]), z)
+    circle = Part.Wire(Part.makeCircle(p["cord_dia"] / 2.0, start, V(1, 0, 0)))
+    return path.makePipeShell([circle], True, False)
+
+
+# =============================================================================
+# DOCUMENT AND MODEL TREE
+# =============================================================================
+def add_feature(doc, group, name, shape):
+    obj = doc.addObject("Part::Feature", name)
+    obj.Shape = shape
+    group.addObject(obj)
+    return obj
+
+
+def add_group(doc, parent, name):
+    grp = doc.addObject("App::DocumentObjectGroup", name)
+    if parent is not None:
+        parent.addObject(grp)
+    return grp
+
+
+def build_document(p, d, warnings):
+    name = "Pump_IoT_Enclosure"
+    if name in App.listDocuments():
+        App.closeDocument(name)
+    doc = App.newDocument(name)
+
+    root = add_group(doc, None, "Enclosure")
+    g_base = add_group(doc, root, "Bottom_Base")
+    g_lid = add_group(doc, root, "Top_Lid")
+    g_ref = add_group(doc, root, "PCB_Reference")
+
+    # ---- Base: (housing + bosses + pillars) - (cutters), live boolean features
+    o = {}
+    o["housing"] = add_feature(doc, g_base, "Outer_Housing", make_outer_housing(p, d, warnings))
+    o["pillars"] = add_feature(doc, g_base, "PCB_Mounting_Pillars", make_pcb_pillars(p, d))
+    o["bosses"] = add_feature(doc, g_base, "Lid_Screw_Bosses", make_lid_screw_bosses(p, d, warnings))
+    for key, label, side in (("gl", "PG9_Left_Cutout", -1), ("gr", "PG9_Right_Cutout", 1)):
+        cyl = doc.addObject("Part::Cylinder", label)   # radius editable in the GUI
+        cyl.Radius, cyl.Height, cyl.Placement = make_gland_cutter_args(p, d, side)
+        g_base.addObject(cyl)
+        o[key] = cyl
+    o["groove"] = add_feature(doc, g_base, "Gasket_Groove", make_gasket_groove(p, d, warnings))
+    o["pcb_holes"] = add_feature(doc, g_base, "PCB_Insert_Holes", make_pcb_insert_holes(p, d))
+    o["lid_inserts"] = add_feature(doc, g_base, "Lid_Insert_Holes", make_lid_insert_holes(p, d))
+    doc.recompute()
+
+    stock = doc.addObject("Part::MultiFuse", "Base_Stock")
+    stock.Shapes = [o["housing"], o["bosses"], o["pillars"]]
+    stock.Refine = True
+    cutters = doc.addObject("Part::Compound", "Base_Cutters")
+    cutters.Links = [o["gl"], o["gr"], o["groove"], o["pcb_holes"], o["lid_inserts"]]
+    base = doc.addObject("Part::Cut", "Bottom_Base_Solid")
+    base.Base, base.Tool = stock, cutters
+    base.Refine = True
+    for obj in (stock, cutters, base):
+        g_base.addObject(obj)
+    doc.recompute()
+
+    # ---- Lid
+    body = add_feature(doc, g_lid, "Lid_Body", make_lid_body(p, d, warnings))
+    surf = Part.Face(offset_wire(d, d["off_flange"], d["H"])).cut(
+        Part.Face(offset_wire(d, -p["spigot_gap"], d["H"])))
+    add_feature(doc, g_lid, "Gasket_Compression_Surface", surf)
+    holes = add_feature(doc, g_lid, "Screw_Clearance_Holes", make_lid_screw_holes(p, d))
+    lid = doc.addObject("Part::Cut", "Top_Lid_Solid")
+    lid.Base, lid.Tool = body, holes
+    lid.Refine = True
+    g_lid.addObject(lid)
+    doc.recompute()
+
+    # ---- References
+    pcb = add_feature(doc, g_ref, "PCB_89x74x50", make_pcb_reference(p, d))
+    gasket = add_feature(doc, g_ref, "Gasket_Installed_Reference", make_gasket_reference(p, d, warnings))
+    free = add_feature(doc, g_ref, "Gasket_Free_Reference", make_gasket_free(p, d))
+
+    base.Label, lid.Label = "Bottom_Base_Solid", "Top_Lid_Solid"
+    add_parameter_sheet(doc, p, d)
+    doc.recompute()
+    return doc, dict(base=base, lid=lid, pcb=pcb, gasket=gasket, free=free,
+                     surface=doc.getObject("Gasket_Compression_Surface"), **o)
+
+
+def add_parameter_sheet(doc, p, d):
+    """Read-only record of the values used (edit the macro, then re-run)."""
+    sh = doc.addObject("Spreadsheet::Sheet", "Parameter_Record")
+    rows = [("Parameter (record only - edit the macro and re-run)", "Value")]
+    rows += [(k, v) for k, v in p.items()]
+    rows += [("derived: " + k, v) for k, v in d.items()]
+    for i, (k, v) in enumerate(rows, 1):
+        sh.set("A%d" % i, "'" + str(k))
+        sh.set("B%d" % i, "%.3f" % v if isinstance(v, float) else str(v))
+    sh.setColumnWidth("A", 330)
+
+
+# =============================================================================
+# VALIDATION
+# =============================================================================
+def lid_deflection(p, d, load):
+    """Fixed-ended beam estimate of lid rim bow on the long screw span (mm).
+    Section = rim band + spigot; centre panel stiffness ignored."""
+    b1, h1 = d["off_flange"] - d["pocket_off"], p["lid_rim_height"]
+    b2, h2 = p["spigot_width"], p["spigot_depth"]
+    a1, a2 = b1 * h1, b2 * h2
+    y1, y2 = h1 / 2.0, -h2 / 2.0
+    yc = (a1 * y1 + a2 * y2) / (a1 + a2)
+    inertia = (b1 * h1 ** 3 / 12.0 + a1 * (y1 - yc) ** 2
+               + b2 * h2 ** 3 / 12.0 + a2 * (y2 - yc) ** 2)
+    span = 2 * d["sx"]
+    return load * span ** 4 / (384.0 * p["abs_modulus_mpa"] * inertia)
+
+
+def validate(p, d, o):
+    results = []
+
+    def check(name, ok, detail=""):
+        results.append((name, bool(ok), detail))
+
+    base, lid, pcb = o["base"].Shape, o["lid"].Shape, o["pcb"].Shape
+    gasket = o["gasket"].Shape
+    H = d["H"]
+    inside = lambda s, x, y, z: s.isInside(V(x, y, z), 1e-6, False)
+
+    for label, s in (("Base", base), ("Lid", lid), ("PCB reference", pcb),
+                     ("Gasket reference", gasket)):
+        check("%s is one valid solid" % label,
+              (not s.isNull()) and s.isValid() and len(s.Solids) == 1
+              and s.Solids[0].isClosed(),
+              "volume %.0f mm^3" % s.Volume)
+        try:
+            s.check(True)
+            check("%s passes OpenCascade BOP check" % label, True)
+        except Exception as exc:
+            check("%s passes OpenCascade BOP check" % label, False, str(exc)[:200])
+
+    for label, a, b in (("Base / lid", base, lid), ("Base / PCB", base, pcb),
+                        ("Lid / PCB", lid, pcb), ("Base / installed gasket", base, gasket),
+                        ("Lid / installed gasket", lid, gasket)):
+        vol = a.common(b).Volume
+        check("No interference: %s" % label, vol < 1e-3, "%.5f mm^3" % vol)
+
+    bb = pcb.BoundBox
+    check("PCB envelope is 89 x 74 x 50",
+          abs(bb.XLength - 89) < 1e-6 and abs(bb.YLength - 74) < 1e-6
+          and abs(bb.ZLength - 50) < 1e-6,
+          "%.2f x %.2f x %.2f" % (bb.XLength, bb.YLength, bb.ZLength))
+
+    # PCB pillars: material around the bore, void on the axis, at all four points
+    ok = all(not inside(base, x, y, d["pcb_z"] - 1)
+             and inside(base, x + p["pillar_dia"] / 2.0 - 0.3, y, d["pcb_z"] - 0.2)
+             for x, y in pcb_hole_positions(d))
+    check("Four PCB pillars with bores at X=+/-39.75, Y=+/-31.5", ok,
+          str(pcb_hole_positions(d)))
+    tip = d["pcb_z"] + p["pcb_thickness"] + p["pcb_washer_thickness"] - p["pcb_screw_length"]
+    check("M2.5 x 15 screw tip stays above floor", tip > p["floor"],
+          "tip z=%.2f, floor top z=%.2f" % (tip, p["floor"]))
+    check("Floor unbroken under PCB pillars",
+          all(inside(base, x, y, p["floor"] - 0.1) for x, y in pcb_hole_positions(d)))
+
+    clear_x = d["cx"] - p["pcb_length"] / 2.0
+    clear_y = d["cy"] - p["pcb_width"] / 2.0
+    check("PCB side clearance >= 5 mm", min(clear_x, clear_y) >= 5,
+          "X %.1f, Y %.1f" % (clear_x, clear_y))
+    gap_lid = pcb.distToShape(lid)[0]
+    check("Lid at least 2 mm from PCB envelope anywhere (spigot)", gap_lid >= 2,
+          "minimum 3D distance %.2f" % gap_lid)
+    probe = Part.makeBox(p["pcb_length"], p["pcb_width"], p["headroom"],
+                         V(-p["pcb_length"] / 2.0, -p["pcb_width"] / 2.0, d["comp_top"]))
+    vol = probe.common(lid).Volume + probe.common(base).Volume
+    check("5 mm free space above highest component", vol < 1e-3)
+
+    # Lid screws
+    ok = all(not inside(lid, x, y, H + 1) and not inside(lid, x, y, d["overall_h"] - 1)
+             and not inside(base, x, y, H - 2)
+             and inside(base, x + p["boss_dia"] / 2.0 * (1 if x > 0 else -1) - (0.3 if x > 0 else -0.3), y, H - 2)
+             and inside(base, x, y, H - p["lid_relief_depth"] - 0.5)
+             for x, y in screw_positions(d))
+    check("Exactly four coaxial M3 lid holes and blind insert bosses",
+          ok and len(o["lid_inserts"].Shape.Solids) == 4,
+          "X=+/-%.2f, Y=+/-%.2f" % (d["sx"], d["sy"]))
+    engage = p["lid_screw_length"] - (p["lid_rim_height"] - p["cbore_depth"])
+    check("M3 x %.0f engagement >= 1.5 x diameter" % p["lid_screw_length"],
+          engage >= 1.5 * p["lid_screw_dia"], "%.2f mm" % engage)
+
+    # Gasket continuity: sample the whole path
+    z_mid = H - p["groove_depth"] / 2.0
+    n = 720
+    samples = lambda off, z: offset_wire(d, off, z).discretize(Number=n)
+    pts = samples(d["off_gc"], z_mid)
+    check("Groove open at every point of the loop",
+          all(not base.isInside(q, 1e-6, False) for q in pts), "%d samples" % len(pts))
+    pts = samples(d["off_gc"], H - p["groove_depth"] - 0.2)
+    check("Groove floor solid around the whole loop",
+          all(base.isInside(q, 1e-6, False) for q in pts))
+    for label, off in (("Inner", d["off_gi"] - 0.2), ("Outer", d["off_go"] + 0.2)):
+        pts = samples(off, H - 0.1)
+        check("%s mating land continuous" % label,
+              all(base.isInside(q, 1e-6, False) for q in pts))
+    pts = samples(d["off_gc"], H + 0.05)
+    check("Lid compression face continuous over the gasket",
+          all(lid.isInside(q, 1e-6, False) for q in pts))
+    web = o["groove"].Shape.distToShape(o["lid_inserts"].Shape)[0]
+    check("Screw holes outside gasket, web >= 2 mm",
+          web >= p["groove_to_insert_web"] - 1e-3, "%.3f mm" % web)
+    dist = o["groove"].Shape.distToShape(o["pillars"].Shape)[0]
+    check("Groove clear of PCB pillars", dist > 5, "%.2f mm" % dist)
+    check("Lid hard stop = target compression",
+          abs(d["actual_compression"] - p["target_compression"]) < 0.01,
+          "%.1f %%" % (100 * d["actual_compression"]))
+
+    # PG9 openings
+    xm = d["cx"] + p["wall"] / 2.0
+    r = p["gland_hole_dia"] / 2.0
+    for label, side in (("left (-X)", -1), ("right (+X)", 1)):
+        x = side * xm
+        ok = (not inside(base, x, p["gland_y"], d["gland_z"])
+              and not inside(base, x, p["gland_y"] + r - 0.2, d["gland_z"])
+              and inside(base, x, p["gland_y"] + r + 0.2, d["gland_z"]))
+        check("PG9 opening through %s wall" % label, ok,
+              "dia %.1f, axis z=%.1f" % (p["gland_hole_dia"], d["gland_z"]))
+        # Gland thread/locknut keep-out inside, hex/wrench space outside
+        inner_len = p["gland_thread_length"] - p["wall"]
+        kin = Part.makeCylinder(p["gland_nut_across_corners"] / 2.0, inner_len,
+                                V(side * d["cx"], p["gland_y"], d["gland_z"]), V(-side, 0, 0))
+        kout = Part.makeCylinder(p["gland_nut_across_corners"] / 2.0, 25.0,
+                                 V(side * (d["cx"] + p["wall"]), p["gland_y"], d["gland_z"]),
+                                 V(side, 0, 0))
+        vol = kin.common(base).Volume + kout.common(base).Volume + kin.common(lid).Volume
+        check("Gland %s: locknut and wrench envelopes free" % label, vol < 1e-3,
+              "%.4f mm^3" % vol)
+        gap = kin.distToShape(pcb)[0]
+        check("Gland %s: gap from thread end to PCB >= 5 mm" % label, gap >= 5,
+              "%.2f mm" % gap)
+
+    # No holes through floor or lid centre panel
+    slab = offset_prism(d, -p["floor_inner_r"], 0.5, p["floor"] - 0.5)
+    check("No openings in the floor", abs(base.common(slab).Volume - slab.Volume) < 1e-2)
+    z0 = H + d["pocket_depth"] + 0.5
+    slab = offset_prism(d, d["pocket_off"] - p["lid_ceiling_r"], z0, z0 + p["lid_panel"] - 1)
+    check("No openings in the lid panel", abs(lid.common(slab).Volume - slab.Volume) < 1e-2)
+    return results
+
+
+# =============================================================================
+# EXPORT AND REPORT
+# =============================================================================
+def export_all(p, d, doc, o, out):
+    base, lid = o["base"], o["lid"]
+    files = {}
+
+    def step(name, objs):
+        path = os.path.join(out, name)
+        Import.export(objs, path)
+        files[name] = path
+
+    step("Bottom_Base.step", [base])
+    step("Top_Lid.step", [lid])
+    step("Complete_Assembly.step", [base, lid])
+
+    def stl(name, shape):
+        mesh = MeshPart.meshFromShape(Shape=shape,
+                                      LinearDeflection=p["stl_linear_deflection"],
+                                      AngularDeflection=p["stl_angular_deflection"],
+                                      Relative=False)
+        path = os.path.join(out, name)
+        mesh.write(path)
+        files[name] = path
+
+    stl("Bottom_Base.stl", base.Shape)
+    # Lid is exported in print orientation: flat outer face on the bed
+    flipped = lid.Shape.copy()
+    flipped.rotate(V(0, 0, 0), V(1, 0, 0), 180)
+    flipped.translate(V(0, 0, -flipped.BoundBox.ZMin))
+    stl("Top_Lid.stl", flipped)
+
+    if App.GuiUp:
+        setup_view(doc, o)               # visibility and colours are saved in the file
+    doc_path = os.path.join(out, "Pump_IoT_Enclosure.FCStd")
+    if os.path.exists(doc_path):
+        os.remove(doc_path)
+    doc.saveAs(doc_path)
+    files["Pump_IoT_Enclosure.FCStd"] = doc_path
+    return files
+
+
+def verify_exports(o, files):
+    """Re-read every exported file and compare it with the source solids."""
+    results = []
+    want = {"Bottom_Base.step": [o["base"].Shape], "Top_Lid.step": [o["lid"].Shape],
+            "Complete_Assembly.step": [o["base"].Shape, o["lid"].Shape]}
+    for name, shapes in want.items():
+        s = Part.read(files[name])
+        total = sum(x.Volume for x in shapes)
+        got = sum(x.Volume for x in s.Solids)
+        results.append(("Re-import %s" % name,
+                        s.isValid() and len(s.Solids) == len(shapes)
+                        and abs(got - total) / total < 1e-4,
+                        "%d solid(s), %.0f mm^3" % (len(s.Solids), got)))
+    for name in ("Bottom_Base.stl", "Top_Lid.stl"):
+        m = Mesh.Mesh(files[name])
+        ok = m.isSolid() and not m.hasNonManifolds() and not m.hasSelfIntersections()
+        results.append(("Watertight mesh %s" % name, ok, "%d facets" % m.CountFacets))
+    return results
+
+
+def write_reports(p, d, results, warnings, files, out):
+    soft, firm = lid_deflection(p, d, p["gasket_load_soft"]), lid_deflection(p, d, p["gasket_load_firm"])
+    squeeze = p["cord_dia"] - p["groove_depth"]
+    force = p["gasket_load_firm"] * d["gasket_length"]
+    lines = ["# Parameter summary (mm)", "",
+             "## Resulting envelope", "",
+             "- Cavity: %.1f x %.1f, floor to mating plane %.1f" % (2 * d["cx"], 2 * d["cy"], d["H"] - p["floor"]),
+             "- Overall closed (without glands): %.1f x %.1f x %.1f" % (d["overall_x"], d["overall_y"], d["overall_h"]),
+             "- Base height %.1f, lid rim %.1f, spigot below mating plane %.1f" % (d["H"], p["lid_rim_height"], p["spigot_depth"]),
+             "- Standoff height %.1f, PCB underside at z=%.1f, component top z=%.1f" % (d["standoff"], d["pcb_z"], d["comp_top"]),
+             "- PCB hole centres: X +/-%.2f, Y +/-%.2f" % (d["hole_x"], d["hole_y"]),
+             "- Lid screw centres: X +/-%.2f, Y +/-%.2f (spacing %.2f x %.2f)" % (d["sx"], d["sy"], 2 * d["sx"], 2 * d["sy"]),
+             "- PG9 axis height z=%.1f on the +X and -X walls" % d["gland_z"],
+             "", "## Gasket", "",
+             "- Cord %.2f, groove %.2f wide x %.2f deep, compression %.0f %%" % (p["cord_dia"], p["groove_width"], p["groove_depth"], 100 * d["actual_compression"]),
+             "- Groove fill %.0f %% (cord area / groove area)" % (100 * d["groove_fill"]),
+             "- Centre-line length %.1f (cut length before splice allowance)" % d["gasket_length"],
+             "", "## Lid stiffness estimate (hand calculation, not FEA)", "",
+             "- Available squeeze: %.2f" % squeeze,
+             "- Mid-span bow with %.1f N/mm gasket load: %.2f (%.0f %% of squeeze)" % (p["gasket_load_soft"], soft, 100 * soft / squeeze),
+             "- Mid-span bow with %.1f N/mm gasket load: %.2f (%.0f %% of squeeze)" % (p["gasket_load_firm"], firm, 100 * firm / squeeze),
+             "- Total gasket reaction at %.1f N/mm: %.0f N, %.0f N per screw" % (p["gasket_load_firm"], force, force / 4),
+             "", "## Assumptions", "",
+             "1. The 50 mm assembly height is measured from the PCB underside and includes the board.",
+             "2. Underside leads/components are shorter than the %.0f mm standoff." % d["standoff"],
+             "3. Mounting holes are symmetrical and centred on the board.",
+             "4. The standoff height is set by the specified M2.5 x 15 screw; the floor is never drilled.",
+             "", "## Verify before manufacture", "",
+             "- PCB hole diameter (modelled %.1f), board thickness, and parts within the screw head keep-out (dia %.1f)." % (p["pcb_hole_dia"], p["pcb_screw_head_keepout_dia"]),
+             "- Insert datasheets: M2.5 bore %.1f x length %.1f; M3 bore %.1f x length %.1f." % (p["pcb_insert_hole_dia"], p["pcb_insert_length"], p["lid_insert_hole_dia"], p["lid_insert_length"]),
+             "- PG9 gland datasheet: panel hole %.1f, thread length %.1f, nut across corners %.1f, allowed wall thickness %.1f." % (p["gland_hole_dia"], p["gland_thread_length"], p["gland_nut_across_corners"], p["wall"]),
+             "- Gland height against actual terminal positions.",
+             "- Gasket material, hardness, load/deflection curve, compression set, splice method.",
+             "", "## All input parameters", "", "| Name | Value |", "|---|---|"]
+    lines += ["| %s | %s |" % kv for kv in p.items()]
+    with open(os.path.join(out, "Parameter_Summary.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+    passed = sum(1 for r in results if r[1])
+    rep = ["# Validation report", "",
+           "FreeCAD %s, OpenCascade %s" % (".".join(App.Version()[:3]), getattr(Part, "OCC_VERSION", "?")),
+           "", "**%d of %d geometric checks passed.**" % (passed, len(results)), "",
+           "| Result | Check | Detail |", "|---|---|---|"]
+    rep += ["| %s | %s | %s |" % ("PASS" if ok else "**FAIL**", n, det) for n, ok, det in results]
+    rep += ["", "## Build warnings", ""] + (["- " + w for w in warnings] or ["- None"])
+    rep += ["", "## Not established by this model", "",
+            "- No IP65/IP67 rating is claimed; that needs testing of assembled parts with the real glands and gasket (IEC 60529).",
+            "- Lid bow figures are a beam estimate with assumed gasket loads (see Parameter_Summary.md).",
+            "- No draft angles are modelled; add them and review thick corner bosses (sink marks) with the moulder.",
+            "- FDM prints are usually porous; seal or use SLA/SLS/MJF before water testing.",
+            "- Thermal dissipation and pressure venting were not analysed."]
+    with open(os.path.join(out, "Validation_Report.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(rep) + "\n")
+
+
+def main():
+    out = os.path.join(PROJECT, "output")
+    os.makedirs(out, exist_ok=True)
+    warnings = []
+    d = derive(P)
+    check_parameters(P, d)
+    doc, o = build_document(P, d, warnings)
+    require_solid(o["base"].Shape, "Bottom base")
+    require_solid(o["lid"].Shape, "Top lid")
+    results = validate(P, d, o)
+    files = export_all(P, d, doc, o, out)
+    results += verify_exports(o, files)
+    write_reports(P, d, results, warnings, files, out)
+
+    for name, ok, detail in results:
+        App.Console.PrintMessage("%s  %s  %s\n" % ("PASS" if ok else "FAIL", name, detail))
+    for w in warnings:
+        App.Console.PrintWarning(w + "\n")
+    App.Console.PrintMessage("overall %.2f x %.2f x %.2f; outputs in %s\n"
+                             % (d["overall_x"], d["overall_y"], d["overall_h"], out))
+
+    if App.GuiUp:
+        views = runpy.run_path(os.path.join(SCRIPTS, "render_views.py"))
+        shots = os.path.join(PROJECT, "screenshots")
+        views["render_all"](o, d, shots)
+        App.setActiveDocument(doc.Name)
+        App.Console.PrintMessage("screenshots in %s\n" % shots)
+    else:
+        App.Console.PrintWarning("Headless run: screenshots need the FreeCAD GUI\n")
+    return doc, o, d, results
+
+
+def setup_view(doc, o):
+    """GUI only: show the finished parts, hide construction features."""
+    import FreeCADGui as Gui
+    show = {o["base"].Name: ((0.55, 0.58, 0.62), 0),
+            o["lid"].Name: ((0.80, 0.82, 0.85), 60),
+            o["pcb"].Name: ((0.10, 0.55, 0.20), 40),
+            o["gasket"].Name: ((0.90, 0.30, 0.10), 0)}
+    for obj in doc.Objects:
+        if obj.isDerivedFrom("App::DocumentObjectGroup"):
+            obj.ViewObject.Visibility = True
+            continue
+        if not hasattr(obj, "Shape"):
+            continue
+        vo = obj.ViewObject
+        vo.Visibility = obj.Name in show
+        if obj.Name in show:
+            vo.ShapeColor, vo.Transparency = show[obj.Name]
+    view = Gui.getDocument(doc.Name).activeView()
+    view.viewAxonometric()
+    view.fitAll()
+
+
+RESULT = main()
+if App.GuiUp and os.environ.get("ENCLOSURE_AUTOCLOSE"):   # used for unattended runs
+    sys.stdout.flush()
+    os._exit(0)
