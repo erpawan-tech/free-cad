@@ -44,3 +44,7 @@ Edit the design's parameter file, then run its macro in FreeCAD (**Macro → Exe
 ```
 
 The macro rebuilds the model, writes `output/Validation_Report.md`, and re-exports the STEP, STL and screenshots.
+
+## License
+
+[MIT](LICENSE) (c) 2026 Pawan Singh.
